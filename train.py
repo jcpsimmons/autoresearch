@@ -1,28 +1,110 @@
 """
 Autoresearch pretraining script. Single-GPU, single-file.
+Supports NVIDIA CUDA, Apple Silicon MPS, and CPU.
 Cherry-picked and simplified from nanochat.
 Usage: uv run train.py
 """
 
 import os
-os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+# ---------------------------------------------------------------------------
+# Platform detection (must happen before other torch imports use CUDA)
+# ---------------------------------------------------------------------------
+
+HAS_CUDA = False
+HAS_MPS = False
+
+import torch
+
+HAS_CUDA = torch.cuda.is_available()
+HAS_MPS = hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
+
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
+if HAS_CUDA:
+    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    device = torch.device("cuda")
+    device_type = "cuda"
+    compute_dtype = torch.bfloat16
+elif HAS_MPS:
+    device = torch.device("mps")
+    device_type = "mps"
+    compute_dtype = torch.bfloat16  # M4 supports bfloat16 natively
+else:
+    device = torch.device("cpu")
+    device_type = "cpu"
+    compute_dtype = torch.bfloat16
 
 import gc
 import time
 from dataclasses import dataclass, asdict
 
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+# Flash Attention 3: NVIDIA GPUs only
+fa3 = None
+if HAS_CUDA:
+    from kernels import get_kernel
+    cap = torch.cuda.get_device_capability()
+    # varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
+    repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
+    fa3 = get_kernel(repo).flash_attn_interface
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+
+# ---------------------------------------------------------------------------
+# Platform utilities
+# ---------------------------------------------------------------------------
+
+def device_synchronize():
+    """Synchronize the compute device (blocks until all work completes)."""
+    if HAS_CUDA:
+        torch.cuda.synchronize()
+    elif HAS_MPS:
+        torch.mps.synchronize()
+
+
+def get_peak_memory_mb():
+    """Return peak memory usage in MB."""
+    if HAS_CUDA:
+        return torch.cuda.max_memory_allocated() / 1024 / 1024
+    elif HAS_MPS:
+        # MPS doesn't track peak; use current driver allocation as approximation
+        return torch.mps.driver_allocated_memory() / 1024 / 1024
+    return 0.0
+
+
+# Platform-specific peak FLOPS for MFU calculation
+if HAS_CUDA:
+    PEAK_FLOPS = 989.5e12    # H100 BF16 peak
+elif HAS_MPS:
+    PEAK_FLOPS = 14.0e12     # M4 Max 40-core GPU (estimated BF16)
+else:
+    PEAK_FLOPS = 1.0e12      # CPU fallback
+
+# ---------------------------------------------------------------------------
+# SDPA sliding window attention masks (cached, for non-FA3 devices)
+# ---------------------------------------------------------------------------
+
+_sliding_window_mask_cache = {}
+
+
+def _get_sliding_window_mask(seq_len, window_size, device, dtype):
+    """Create and cache a causal sliding window attention mask for SDPA."""
+    key = (seq_len, window_size, str(device), dtype)
+    if key not in _sliding_window_mask_cache:
+        rows = torch.arange(seq_len, device=device).unsqueeze(1)
+        cols = torch.arange(seq_len, device=device).unsqueeze(0)
+        # Causal + sliding window: attend only to positions within window, in the past
+        causal_window = (rows >= cols) & (rows - cols < window_size)
+        # Float additive mask: 0 for attend, -inf for mask out
+        mask = torch.where(causal_window,
+                           torch.zeros(1, device=device, dtype=dtype),
+                           torch.full((1,), float('-inf'), device=device, dtype=dtype))
+        _sliding_window_mask_cache[key] = mask
+    return _sliding_window_mask_cache[key]
+
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -89,7 +171,33 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        if fa3 is not None:
+            # Flash Attention 3 on NVIDIA GPUs (native sliding window support)
+            y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        else:
+            # SDPA fallback for MPS/CPU
+            # Reshape: (B, T, H, D) -> (B, H, T, D) for SDPA
+            q_sdpa = q.transpose(1, 2)
+            k_sdpa = k.transpose(1, 2)
+            v_sdpa = v.transpose(1, 2)
+
+            # Handle GQA: expand k, v if fewer KV heads than query heads
+            if self.n_kv_head < self.n_head:
+                repeat = self.n_head // self.n_kv_head
+                k_sdpa = k_sdpa.repeat_interleave(repeat, dim=1)
+                v_sdpa = v_sdpa.repeat_interleave(repeat, dim=1)
+
+            win = window_size[0] if isinstance(window_size, tuple) else window_size
+            if 0 < win < T:
+                # Sliding window causal attention via precomputed mask
+                mask = _get_sliding_window_mask(T, win, q_sdpa.device, q_sdpa.dtype)
+                y = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=mask)
+            else:
+                # Full causal attention
+                y = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=True)
+
+            y = y.transpose(1, 2)  # back to (B, T, H, D)
+
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -174,10 +282,10 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
-        # Cast embeddings to bf16
-        self.transformer.wte.to(dtype=torch.bfloat16)
+        # Cast embeddings to compute dtype
+        self.transformer.wte.to(dtype=compute_dtype)
         for ve in self.value_embeds.values():
-            ve.to(dtype=torch.bfloat16)
+            ve.to(dtype=compute_dtype)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         if device is None:
@@ -187,7 +295,7 @@ class GPT(nn.Module):
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.bfloat16(), sin.bfloat16()
+        cos, sin = cos.to(compute_dtype), sin.to(compute_dtype)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :]
         return cos, sin
 
@@ -301,7 +409,6 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
 
-@torch.compile(dynamic=False, fullgraph=True)
 def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
     p.mul_(1 - lr_t * wd_t)
     exp_avg.lerp_(grad, 1 - beta1_t)
@@ -312,7 +419,6 @@ def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_
     step_size = lr_t / bias1
     p.add_(exp_avg / denom, alpha=-step_size)
 
-@torch.compile(dynamic=False, fullgraph=True)
 def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
                     momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
     # Nesterov momentum
@@ -320,7 +426,7 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)
     g = stacked_grads.lerp_(momentum_buffer, momentum)
     # Polar express orthogonalization
-    X = g.bfloat16()
+    X = g.to(compute_dtype)
     X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
     if g.size(-2) > g.size(-1):
         for a, b, c in polar_express_coeffs[:ns_steps]:
@@ -350,6 +456,11 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
     wd = wd_t.to(g.dtype)
     mask = (g * stacked_params) >= 0
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+
+# Compile optimizer kernels on CUDA for performance; eager mode on MPS/CPU
+if HAS_CUDA:
+    adamw_step_fused = torch.compile(adamw_step_fused, dynamic=False, fullgraph=True)
+    muon_step_fused = torch.compile(muon_step_fused, dynamic=False, fullgraph=True)
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -397,12 +508,12 @@ class MuonAdamW(torch.optim.Optimizer):
         p = params[0]
         state = self.state[p]
         num_params = len(params)
-        shape, device, dtype = p.shape, p.device, p.dtype
+        shape, dev, dtype = p.shape, p.device, p.dtype
         if "momentum_buffer" not in state:
-            state["momentum_buffer"] = torch.zeros(num_params, *shape, dtype=dtype, device=device)
+            state["momentum_buffer"] = torch.zeros(num_params, *shape, dtype=dtype, device=dev)
         if "second_momentum_buffer" not in state:
             state_shape = (num_params, shape[-2], 1) if shape[-2] >= shape[-1] else (num_params, 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=dev)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
         stacked_grads = torch.stack([p.grad for p in params])
         stacked_params = torch.stack(params)
@@ -434,7 +545,7 @@ HEAD_DIM = 128          # target head dimension for attention
 WINDOW_PATTERN = "SSSL" # sliding window pattern: L=full, S=half context
 
 # Optimization
-TOTAL_BATCH_SIZE = 2**19 # ~524K tokens per optimizer step
+TOTAL_BATCH_SIZE = 2**17 if HAS_MPS else 2**19  # MPS: 128K tokens/step, CUDA: 524K tokens/step
 EMBEDDING_LR = 0.6      # learning rate for token embeddings (Adam)
 UNEMBEDDING_LR = 0.004  # learning rate for lm_head (Adam)
 MATRIX_LR = 0.04        # learning rate for matrix parameters (Muon)
@@ -447,7 +558,7 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEVICE_BATCH_SIZE = 64 if HAS_MPS else 128  # MPS: conservative for unified memory
 
 # ---------------------------------------------------------------------------
 # Setup: tokenizer, model, optimizer, dataloader
@@ -455,11 +566,21 @@ DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
 
 t_start = time.time()
 torch.manual_seed(42)
-torch.cuda.manual_seed(42)
+if HAS_CUDA:
+    torch.cuda.manual_seed(42)
+elif HAS_MPS:
+    torch.mps.manual_seed(42)
 torch.set_float32_matmul_precision("high")
-device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-H100_BF16_PEAK_FLOPS = 989.5e12
+
+# Autocast context: bf16 on CUDA/CPU, fp16 on MPS (better tested)
+if device_type == "mps":
+    autocast_ctx = torch.amp.autocast(device_type="mps", dtype=torch.float16)
+elif device_type == "cuda":
+    autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+else:
+    autocast_ctx = torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16)
+
+print(f"Platform: {device} | dtype: {compute_dtype} | peak_flops: {PEAK_FLOPS:.1e}")
 
 tokenizer = Tokenizer.from_directory()
 vocab_size = tokenizer.get_vocab_size()
@@ -504,9 +625,11 @@ optimizer = model.setup_optimizer(
     weight_decay=WEIGHT_DECAY,
 )
 
-model = torch.compile(model, dynamic=False)
+# torch.compile: use on CUDA, skip on MPS (limited support causes slowdowns)
+if HAS_CUDA:
+    model = torch.compile(model, dynamic=False)
 
-train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
+train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train", device=device)
 x, y, epoch = next(train_loader)  # prefetch first batch
 
 print(f"Time budget: {TIME_BUDGET}s")
@@ -540,7 +663,7 @@ total_training_time = 0
 step = 0
 
 while True:
-    torch.cuda.synchronize()
+    device_synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
@@ -570,7 +693,7 @@ while True:
         print("FAIL")
         exit(1)
 
-    torch.cuda.synchronize()
+    device_synchronize()
     t1 = time.time()
     dt = t1 - t0
 
@@ -583,7 +706,7 @@ while True:
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1))
     pct_done = 100 * progress
     tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
-    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / H100_BF16_PEAK_FLOPS
+    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / PEAK_FLOPS
     remaining = max(0, TIME_BUDGET - total_training_time)
 
     print(f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.1f}% | epoch: {epoch} | remaining: {remaining:.0f}s    ", end="", flush=True)
@@ -609,19 +732,19 @@ total_tokens = step * TOTAL_BATCH_SIZE
 # Final eval
 model.eval()
 with autocast_ctx:
-    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE)
+    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE, device=device)
 
 # Final summary
 t_end = time.time()
 startup_time = t_start_training - t_start
-steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / H100_BF16_PEAK_FLOPS if total_training_time > 0 else 0
-peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / PEAK_FLOPS if total_training_time > 0 else 0
+peak_memory_mb = get_peak_memory_mb()
 
 print("---")
 print(f"val_bpb:          {val_bpb:.6f}")
 print(f"training_seconds: {total_training_time:.1f}")
 print(f"total_seconds:    {t_end - t_start:.1f}")
-print(f"peak_vram_mb:     {peak_vram_mb:.1f}")
+print(f"peak_vram_mb:     {peak_memory_mb:.1f}")
 print(f"mfu_percent:      {steady_state_mfu:.2f}")
 print(f"total_tokens_M:   {total_tokens / 1e6:.1f}")
 print(f"num_steps:        {step}")
